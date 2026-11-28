@@ -1,0 +1,113 @@
+# H2E Default Configuration
+# Optimized for Apple M1 (16 GB unified memory) and minimal cloud API spend.
+
+project:
+  workspace_dir: "projects"
+
+ingest:
+  dpi: 300
+  prefer_native_image_extract: true
+  auto_split_spreads: true
+  spread_aspect_ratio_threshold: 1.28
+  deskew: true
+  max_skew_angle: 8.0
+  denoise: true
+  illumination_normalize: true
+  crop_dark_borders: true
+
+ocr:
+  # Primary engine: "surya" (MPS/CPU layout + Devanagari OCR) or "tesseract" (lightweight fallback)
+  primary_engine: "surya"
+  fallback_engine: "tesseract"
+  languages: ["hi", "sa", "en"]
+  tesseract_lang: "hin+san+eng"
+  batch_size: 4
+  min_line_confidence: 0.72
+  crosscheck_with_tesseract: true
+  enable_local_vlm_repair: true
+  enable_cloud_vlm_fallback: false
+  max_vlm_repairs_per_page: 4
+
+reconstruct:
+  header_band_ratio: 0.08
+  footer_band_ratio: 0.08
+  min_repeating_header_pages: 3
+  stitch_cross_page_paragraphs: true
+  detect_verses: true
+
+images:
+  # Smart classification: keep artwork/photos untouched, localize labeled diagrams
+  mode: "smart_classify_and_translate"
+  diagram_min_devanagari_boxes: 2
+  diagram_min_devanagari_chars: 6
+  use_vlm_tiebreaker: true
+  inpaint_backend: "auto" # "auto" (OpenCV for uniform bg, LaMa for textured), "opencv", "lama"
+  clean_artwork_contrast: false
+  english_font_paths:
+    - "/System/Library/Fonts/Supplemental/Georgia.ttf"
+    - "/System/Library/Fonts/Supplemental/Times New Roman.ttf"
+    - "/Library/Fonts/NotoSerif-Regular.ttf"
+
+glossary:
+  min_term_frequency: 2
+  max_terms: 150
+  include_iast: true
+  include_first_occurrence_footnotes: true
+  seed_spiritual_terms: true
+
+translation:
+  # Local Ollama model (gemma3:12b fits comfortably in 16 GB once OCR/inpainting models unload)
+  local_provider: "ollama"
+  local_model: "gemma3:12b"
+  ollama_base_url: "http://localhost:11434"
+  ollama_timeout_seconds: 180
+  local_temperature: 0.25
+
+  # Selective Cloud Escalation via LiteLLM (provider-agnostic; configure API key via env var)
+  cloud_enabled: false
+  cloud_model: "gemini/gemini-2.5-flash"
+  cloud_verse_model: "gemini/gemini-2.5-pro"
+  cloud_temperature: 0.3
+  max_budget_usd: 2.00
+
+  # Escalation triggers
+  escalate_verses: true
+  escalate_on_quality_fail: true
+  max_local_retries: 1
+  chunk_target_chars: 1800
+  rolling_summary_sentences: 3
+
+  # Quality gate thresholds
+  max_devanagari_leak_ratio: 0.04
+  min_length_ratio: 0.45
+  max_length_ratio: 2.40
+
+  # Output style for Sanskrit/Hindi verses
+  verse_render_mode: "bilingual" # "bilingual" (Devanagari + IAST + English), "iast_english", "english_only"
+
+pdf:
+  compiler: "typst"
+  template: "templates/spiritual_book.typ"
+  paper_width: "6in"
+  paper_height: "9in"
+  margin_inside: "0.85in"
+  margin_outside: "0.65in"
+  margin_top: "0.8in"
+  margin_bottom: "0.85in"
+  body_font:
+    - "Noto Serif"
+    - "Charter"
+    - "Georgia"
+    - "Iowan Old Style"
+  devanagari_font:
+    - "Noto Serif Devanagari"
+    - "Kohinoor Devanagari"
+    - "Devanagari MT"
+  body_size: "10.5pt"
+  include_toc: true
+  include_glossary_appendix: true
+
+runtime:
+  # Subprocess isolation ensures Surya/PyTorch, LaMa, and Ollama never share the 16 GB RAM pool
+  isolate_ml_stages: true
+  unload_ollama_after_stage: true
