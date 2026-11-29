@@ -23,6 +23,7 @@ from h2e.models import (
     H2EConfig,
     ImagesConfig,
 )
+from h2e.progress import Heartbeat, log
 from h2e.state import ProjectState
 from h2e.text_utils import devanagari_char_count, normalize_devanagari
 from h2e.workspace import BookWorkspace
@@ -51,12 +52,13 @@ def _detect_diagram_labels(image_path: Path, tesseract_lang: str) -> list[Diagra
     else:
         gray_up = gray
 
-    data = pytesseract.image_to_data(
-        gray_up,
-        lang=tesseract_lang,
-        config="--oem 1 --psm 11",
-        output_type=pytesseract.Output.DICT,
-    )
+    with Heartbeat("[images] Tesseract is still reading labels inside this figure"):
+        data = pytesseract.image_to_data(
+            gray_up,
+            lang=tesseract_lang,
+            config="--oem 1 --psm 11",
+            output_type=pytesseract.Output.DICT,
+        )
 
     word_boxes: list[dict[str, object]] = []
     for i in range(len(data["text"])):
@@ -358,6 +360,17 @@ def render_english_labels(
     return dest_path
 
 
+def _write_figures_manifest(ws: BookWorkspace, figures: dict[str, FigureRecord]) -> None:
+    ws.figures_manifest_path.write_text(
+        json.dumps(
+            {key: figure.model_dump(mode="json") for key, figure in figures.items()},
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+
 def _save_labels_manifest(ws: BookWorkspace, fig: FigureRecord) -> Path:
     path = ws.figures_dir / f"{fig.figure_id}_labels.json"
     payload = {
@@ -400,7 +413,8 @@ def run_images_stage(
 
     doc = BookDocument.model_validate_json(source_doc_path.read_text(encoding="utf-8"))
     state = ProjectState(ws.state_db_path)
-    state.mark_stage_started("images", {"render_only": render_only})
+    stage_name = "images_render" if render_only else "images"
+    state.mark_stage_started(stage_name, {"render_only": render_only})
 
     # If a previous figures manifest exists and not forcing, hydrate prior classification & labels
     existing_figs: dict[str, FigureRecord] = {}
@@ -414,7 +428,8 @@ def run_images_stage(
 
     try:
         updated: dict[str, FigureRecord] = {}
-        for fig_id, fig in doc.figures.items():
+        total_figures = len(doc.figures)
+        for index, (fig_id, fig) in enumerate(doc.figures.items(), start=1):
             if fig_id in existing_figs and not force:
                 # Preserve existing classification and any translated captions/labels
                 prev = existing_figs[fig_id]
@@ -432,9 +447,40 @@ def run_images_stage(
             orig_abs = ws.root / fig.original_crop_path
             inpainted_abs = ws.figures_dir / f"{fig_id}_inpainted.png"
             final_abs = ws.book_figures_dir / f"{fig_id}.png"
+            labels_path = ws.figures_dir / f"{fig_id}_labels.json"
+            extract_checkpoint = state.get_checkpoint("images", fig_id)
+            render_checkpoint = state.get_checkpoint("images_render", fig_id)
+            extract_done = (
+                not force
+                and not render_only
+                and extract_checkpoint is not None
+                and extract_checkpoint["status"] == "completed"
+                and orig_abs.exists()
+            )
+            render_done = (
+                render_only
+                and not force
+                and render_checkpoint is not None
+                and render_checkpoint["status"] == "completed"
+                and final_abs.exists()
+                and (
+                    not labels_path.exists()
+                    or labels_path.stat().st_mtime <= final_abs.stat().st_mtime
+                )
+            )
+            if extract_done or render_done:
+                if not final_abs.exists() and orig_abs.exists():
+                    shutil.copy2(orig_abs, final_abs)
+                fig.final_image_path = str(final_abs.relative_to(ws.root))
+                updated[fig_id] = fig
+                _write_figures_manifest(ws, updated)
+                log(f"[images] figure {index}/{total_figures} {fig_id}: already done, skipping")
+                continue
 
+            log(f"[images] figure {index}/{total_figures} {fig_id}: starting")
             if not render_only or force or not inpainted_abs.exists():
                 if not render_only or force:
+                    log(f"[images] figure {index}/{total_figures} {fig_id}: classifying and reading labels")
                     labels = _detect_diagram_labels(orig_abs, cfg.ocr.tesseract_lang)
                     # Preserve already-translated english_text if re-running lightly
                     prev_by_hi = {lbl.hindi_text: lbl.english_text for lbl in fig.labels if lbl.english_text}
@@ -477,29 +523,29 @@ def run_images_stage(
 
             fig.final_image_path = str(final_abs.relative_to(ws.root))
             updated[fig_id] = fig
+            checkpoint_stage = "images_render" if render_only else "images"
             state.set_checkpoint(
-                "images",
+                checkpoint_stage,
                 fig_id,
                 "completed",
                 {"kind": fig.kind.value, "labels": len(fig.labels), "inpaint": fig.inpaint_method},
             )
+            _write_figures_manifest(ws, updated)
+            log(
+                f"[images] figure {index}/{total_figures} {fig_id}: "
+                f"{fig.kind.value}, {len(fig.labels)} labels, saved"
+            )
 
         doc.figures = updated
-        ws.figures_manifest_path.write_text(
-            json.dumps(
-                {k: v.model_dump(mode="json") for k, v in updated.items()},
-                indent=2,
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
+        _write_figures_manifest(ws, updated)
         source_doc_path.write_text(doc.model_dump_json(indent=2), encoding="utf-8")
 
         if used_vlm and cfg.runtime.unload_ollama_after_stage:
             llm.unload_local()
 
-        state.mark_stage_completed("images", {"total_figures": len(updated)})
+        state.mark_stage_completed(stage_name, {"total_figures": len(updated)})
+        log(f"[images] finished {len(updated)} figures ({stage_name})")
         return updated
     except Exception as exc:
-        state.mark_stage_failed("images", str(exc))
+        state.mark_stage_failed(stage_name, str(exc))
         raise

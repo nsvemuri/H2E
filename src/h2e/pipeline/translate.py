@@ -6,8 +6,6 @@ import json
 import re
 from pathlib import Path
 
-from rich.progress import Progress
-
 from h2e.llm import HybridLlmClient, LlmResponse
 from h2e.models import (
     BookBlock,
@@ -22,6 +20,8 @@ from h2e.models import (
     QualityCheckResult,
     TranslationConfig,
 )
+from h2e.progress import Heartbeat, log
+from h2e.quality import assess_workspace, print_quality
 from h2e.state import BudgetExceededError, ProjectState
 from h2e.text_utils import devanagari_ratio
 from h2e.workspace import BookWorkspace
@@ -318,40 +318,49 @@ def _translate_figures_and_labels(
     force: bool,
 ) -> None:
     """Translate figure captions and labeled-diagram text boxes, syncing back to labels.json."""
-    for fig_id, fig in doc.figures.items():
+    figure_ids = list(doc.figures)
+    for index, fig_id in enumerate(figure_ids, start=1):
+        fig = doc.figures[fig_id]
         # 1. Translate caption
         if fig.caption_hindi and (force or not fig.caption_english):
+            log(f"[translate] figure {index}/{len(figure_ids)} {fig_id}: caption")
             relevant = select_relevant_glossary(fig.caption_hindi, glossary)
-            resp = llm.chat_local(
-                system_prompt=_PROSE_SYSTEM_PROMPT,
-                user_prompt=(
-                    f"{format_glossary_prompt(relevant, glossary.style_notes)}\n\n"
-                    f"Translate this figure caption concisely:\n{fig.caption_hindi}"
-                ),
-                stage="translate_caption",
-                item_key=fig_id,
-                temperature=0.15,
-            )
+            with Heartbeat(f"[translate] figure {fig_id} caption is still being translated"):
+                resp = llm.chat_local(
+                    system_prompt=_PROSE_SYSTEM_PROMPT,
+                    user_prompt=(
+                        f"{format_glossary_prompt(relevant, glossary.style_notes)}\n\n"
+                        f"Translate this figure caption concisely:\n{fig.caption_hindi}"
+                    ),
+                    stage="translate_caption",
+                    item_key=fig_id,
+                    temperature=0.15,
+                )
             fig.caption_english = resp.text.strip()
 
         # 2. Batch-translate diagram labels concisely (1 local call per diagram!)
         if fig.kind == FigureKind.LABELED_DIAGRAM and fig.labels:
             pending_labels = [lbl for lbl in fig.labels if force or not lbl.english_text]
             if pending_labels:
+                log(
+                    f"[translate] figure {index}/{len(figure_ids)} {fig_id}: "
+                    f"{len(pending_labels)} diagram labels"
+                )
                 combined_hi = " ".join(lbl.hindi_text for lbl in pending_labels)
                 relevant = select_relevant_glossary(combined_hi, glossary)
                 label_map_in = {lbl.label_id: lbl.hindi_text for lbl in pending_labels}
-                resp = llm.chat_local(
-                    system_prompt=_LABEL_SYSTEM_PROMPT,
-                    user_prompt=(
-                        f"{format_glossary_prompt(relevant, glossary.style_notes)}\n\n"
-                        f"Diagram caption: {fig.caption_english or fig.caption_hindi}\n"
-                        f"Labels JSON to translate:\n{json.dumps(label_map_in, ensure_ascii=False, indent=2)}"
-                    ),
-                    stage="translate_diagram_labels",
-                    item_key=fig_id,
-                    temperature=0.1,
-                )
+                with Heartbeat(f"[translate] figure {fig_id} labels are still being translated"):
+                    resp = llm.chat_local(
+                        system_prompt=_LABEL_SYSTEM_PROMPT,
+                        user_prompt=(
+                            f"{format_glossary_prompt(relevant, glossary.style_notes)}\n\n"
+                            f"Diagram caption: {fig.caption_english or fig.caption_hindi}\n"
+                            f"Labels JSON to translate:\n{json.dumps(label_map_in, ensure_ascii=False, indent=2)}"
+                        ),
+                        stage="translate_diagram_labels",
+                        item_key=fig_id,
+                        temperature=0.1,
+                    )
                 translated_map = _parse_json_object(resp.text)
                 for lbl in pending_labels:
                     if lbl.label_id in translated_map and translated_map[lbl.label_id].strip():
@@ -446,6 +455,7 @@ def write_review_report(ws: BookWorkspace, state: ProjectState, doc: BookDocumen
     """Generate a focused `review_report.md` highlighting only items deserving human eyeballs."""
     flags = state.list_review_flags()
     cost_rows = state.cost_summary()
+    quality = assess_workspace(ws)
 
     lines: list[str] = [
         f"# H2E Review Report: {doc.metadata.title_english or ws.slug}",
@@ -456,6 +466,8 @@ def write_review_report(ws: BookWorkspace, state: ProjectState, doc: BookDocumen
         f"{sum(1 for f in doc.figures.values() if f.kind == FigureKind.ARTWORK)} preserved artworks)",
         f"- **Total Cloud Spend:** ${state.total_cloud_spend():.4f}",
         f"- **Flagged Items:** {len(flags)}",
+        "",
+        quality.markdown() if quality else "",
         "",
         "## How to Review & Rebuild ($0 LLM Cost)",
         "1. Edit any translated prose/verse in `book/chapters/*.md`.",
@@ -538,50 +550,73 @@ def run_translate_stage(
         target_chapters = [
             ch for ch in doc.chapters if chapter_filter is None or ch.chapter_number in chapter_filter
         ]
-        total_blocks = sum(len(ch.blocks) for ch in target_chapters)
+        total_blocks = sum(
+            1
+            for ch in target_chapters
+            for blk in ch.blocks
+            if blk.kind != LayoutLabel.FIGURE and blk.hindi_text.strip()
+        )
+        finished_blocks = 0
+        log(f"[translate] {total_blocks} text blocks queued")
 
-        with Progress() as progress:
-            task = progress.add_task("Translating spiritual book...", total=max(1, total_blocks))
-            for ch in target_chapters:
+        for ch in target_chapters:
                 # Translate chapter title
                 if ch.title_hindi and (force or not ch.title_english):
+                    log(f"[translate] chapter {ch.chapter_number} title")
                     rel = select_relevant_glossary(ch.title_hindi, glossary)
-                    resp = llm.chat_local(
-                        system_prompt=_PROSE_SYSTEM_PROMPT,
-                        user_prompt=(
-                            f"{format_glossary_prompt(rel, glossary.style_notes)}\n\n"
-                            f"Translate this chapter title gracefully (title only):\n{ch.title_hindi}"
-                        ),
-                        stage="translate_title",
-                        item_key=f"ch_{ch.chapter_number:02d}",
-                        temperature=0.15,
-                    )
+                    with Heartbeat("[translate] still waiting on the local model for the chapter title"):
+                        resp = llm.chat_local(
+                            system_prompt=_PROSE_SYSTEM_PROMPT,
+                            user_prompt=(
+                                f"{format_glossary_prompt(rel, glossary.style_notes)}\n\n"
+                                f"Translate this chapter title gracefully (title only):\n{ch.title_hindi}"
+                            ),
+                            stage="translate_title",
+                            item_key=f"ch_{ch.chapter_number:02d}",
+                            temperature=0.15,
+                        )
                     ch.title_english = resp.text.strip().strip('"').splitlines()[0]
 
                 rolling_summary = ""
                 recent_translated: list[str] = []
 
                 for blk in ch.blocks:
-                    if blk.kind == LayoutLabel.FIGURE:
-                        progress.advance(task)
+                    if blk.kind == LayoutLabel.FIGURE or not blk.hindi_text.strip():
                         continue
+                    finished_blocks += 1
                     if not force and state.is_item_completed("translate", blk.block_id) and blk.english_text:
                         recent_translated.append(blk.english_text)
-                        progress.advance(task)
+                        log(
+                            f"[translate] block {finished_blocks}/{total_blocks} "
+                            f"{blk.block_id}: already translated, skipping"
+                        )
                         continue
 
-                    if blk.kind == LayoutLabel.VERSE:
-                        _translate_verse_block(blk, glossary, rolling_summary, cfg, llm, state)
-                    else:
-                        _translate_prose_block(blk, glossary, rolling_summary, cfg, llm, state)
+                    log(
+                        f"[translate] block {finished_blocks}/{total_blocks} "
+                        f"{blk.block_id} ({blk.kind.value}) via {cfg.translation.local_model}"
+                    )
+                    with Heartbeat(
+                        f"[translate] block {finished_blocks}/{total_blocks} "
+                        f"{blk.block_id} is still being translated"
+                    ):
+                        if blk.kind == LayoutLabel.VERSE:
+                            _translate_verse_block(blk, glossary, rolling_summary, cfg, llm, state)
+                        else:
+                            _translate_prose_block(blk, glossary, rolling_summary, cfg, llm, state)
 
+                    recent_translated.append(blk.english_text)
+                    ws.translated_book_path.write_text(doc.model_dump_json(indent=2), encoding="utf-8")
                     state.set_checkpoint(
                         "translate",
                         blk.block_id,
                         "completed",
                         {"tier": blk.translation_tier, "model": blk.model_used},
                     )
-                    recent_translated.append(blk.english_text)
+                    log(
+                        f"[translate] block {finished_blocks}/{total_blocks} "
+                        f"{blk.block_id}: saved ({blk.translation_tier})"
+                    )
 
                     # Refresh compact rolling summary every 3 blocks (local $0)
                     if len(recent_translated) >= 3:
@@ -598,10 +633,6 @@ def run_translate_stage(
                         except Exception:
                             pass
                         recent_translated = recent_translated[-1:]
-
-                    # Save incrementally after every block so long books survive interruption
-                    ws.translated_book_path.write_text(doc.model_dump_json(indent=2), encoding="utf-8")
-                    progress.advance(task)
 
                 # Optional chapter-level polish pass
                 if polish in ("local", "cloud"):
@@ -623,6 +654,7 @@ def run_translate_stage(
             )
         export_chapters_markdown(ws, doc)
         write_review_report(ws, state, doc)
+        print_quality(assess_workspace(ws))
 
         if cfg.runtime.unload_ollama_after_stage:
             llm.unload_local()

@@ -165,13 +165,19 @@ class ProjectState:
                 (stage, item_key, status, _utc_now(), json.dumps(meta or {})),
             )
 
-    def is_item_completed(self, stage: str, item_key: str) -> bool:
+    def get_checkpoint(self, stage: str, item_key: str) -> dict[str, Any] | None:
         with self._conn() as conn:
             row = conn.execute(
-                "SELECT status FROM item_checkpoints WHERE stage=? AND item_key=?",
+                "SELECT status, meta_json FROM item_checkpoints WHERE stage=? AND item_key=?",
                 (stage, item_key),
             ).fetchone()
-        return bool(row and row["status"] == "completed")
+        if row is None:
+            return None
+        return {"status": row["status"], "meta": json.loads(row["meta_json"] or "{}")}
+
+    def is_item_completed(self, stage: str, item_key: str) -> bool:
+        checkpoint = self.get_checkpoint(stage, item_key)
+        return bool(checkpoint and checkpoint["status"] == "completed")
 
     def count_checkpoints(self, stage: str) -> dict[str, int]:
         with self._conn() as conn:

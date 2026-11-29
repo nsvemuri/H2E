@@ -97,6 +97,10 @@ class BookWorkspace:
         return self.root / "review_report.md"
 
     @property
+    def quality_report_path(self) -> Path:
+        return self.root / "quality_report.json"
+
+    @property
     def typst_source_path(self) -> Path:
         return self.root / "output" / f"{self.slug}.typ"
 

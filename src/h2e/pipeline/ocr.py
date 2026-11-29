@@ -10,7 +10,6 @@ import cv2
 import numpy as np
 import pytesseract
 from PIL import Image
-from rich.progress import Progress
 
 from h2e.llm import HybridLlmClient
 from h2e.memory import release_torch_memory
@@ -24,6 +23,7 @@ from h2e.models import (
     PageArtifact,
     PageOcrResult,
 )
+from h2e.progress import Heartbeat, log
 from h2e.state import BudgetExceededError, ProjectState
 from h2e.text_utils import (
     devanagari_ratio,
@@ -112,6 +112,9 @@ def _run_surya_batch(
 ) -> list[PageOcrResult]:
     """Run Surya layout + OCR over a mini-batch of pages and return structured results."""
     # Support both Surya 0.8+ predictor API and legacy functional API gracefully
+    first = pages[0].page_number
+    last = pages[-1].page_number
+    log(f"[ocr] loading Surya for pages {first}-{last}")
     pil_images = [Image.open(ws.root / p.ocr_image_path).convert("RGB") for p in pages]
     results: list[PageOcrResult] = []
 
@@ -120,18 +123,19 @@ def _run_surya_batch(
         from surya.layout import LayoutPredictor
         from surya.recognition import RecognitionPredictor
 
-        det_predictor = DetectionPredictor()
-        rec_predictor = RecognitionPredictor()
-        layout_predictor = LayoutPredictor()
+        with Heartbeat(f"[ocr] Surya is still reading pages {first}-{last}"):
+            det_predictor = DetectionPredictor()
+            rec_predictor = RecognitionPredictor()
+            layout_predictor = LayoutPredictor()
 
-        layout_preds = layout_predictor(pil_images)
-        langs_batch = [cfg.ocr.languages for _ in pil_images]
-        ocr_preds = rec_predictor(pil_images, langs_batch, det_predictor=det_predictor)
+            layout_preds = layout_predictor(pil_images)
+            langs_batch = [cfg.ocr.languages for _ in pil_images]
+            ocr_preds = rec_predictor(pil_images, langs_batch, det_predictor=det_predictor)
 
-        for page_art, lp, op in zip(pages, layout_preds, ocr_preds):
-            results.append(_assemble_surya_page(ws, page_art, lp, op))
+            for page_art, lp, op in zip(pages, layout_preds, ocr_preds):
+                results.append(_assemble_surya_page(ws, page_art, lp, op))
 
-        del det_predictor, rec_predictor, layout_predictor
+            del det_predictor, rec_predictor, layout_predictor
     finally:
         for im in pil_images:
             im.close()
@@ -337,7 +341,12 @@ def _run_tesseract_page(
     ocr_gray = cv2.imread(str(ws.root / page_art.ocr_image_path), cv2.IMREAD_GRAYSCALE)
     h, w = ocr_gray.shape[:2]
 
+    log(f"[ocr] page {page_art.page_number}: detecting embedded figures")
     figure_boxes = _detect_figure_regions_opencv(raw_bgr, ocr_gray)
+    log(
+        f"[ocr] page {page_art.page_number}: reading Devanagari with Tesseract "
+        f"({cfg.ocr.tesseract_lang})"
+    )
 
     # Mask out figure regions before running body-text Tesseract so diagram labels
     # don't bleed into body prose (Stage 4 handles diagram labels separately).
@@ -346,12 +355,14 @@ def _run_tesseract_page(
         x1, y1, x2, y2 = fb.as_int_tuple(w, h)
         text_only_gray[y1:y2, x1:x2] = 255
 
-    data = pytesseract.image_to_data(
-        text_only_gray,
-        lang=cfg.ocr.tesseract_lang,
-        config="--oem 1 --psm 3",
-        output_type=pytesseract.Output.DICT,
-    )
+    with Heartbeat(f"[ocr] page {page_art.page_number}: Tesseract is still reading this page"):
+        data = pytesseract.image_to_data(
+            text_only_gray,
+            lang=cfg.ocr.tesseract_lang,
+            config="--oem 1 --psm 3",
+            output_type=pytesseract.Output.DICT,
+        )
+    log(f"[ocr] page {page_art.page_number}: Tesseract finished, assembling reading order")
 
     # Group words into (block_num, par_num, line_num)
     grouped_lines: dict[tuple[int, int, int], list[dict[str, Any]]] = {}
@@ -542,14 +553,22 @@ def _repair_low_confidence_blocks(
         repaired_text: str | None = None
         if ollama_ready:
             try:
-                resp = llm.chat_local(
-                    system_prompt=_OCR_REPAIR_SYSTEM,
-                    user_prompt="Transcribe the exact Hindi/Sanskrit text in this cropped scan.",
-                    stage="ocr_repair",
-                    item_key=block.block_id,
-                    image_path=crop_path,
-                    temperature=0.0,
+                log(
+                    f"[ocr] page {page_art.page_number} block {block.block_id}: "
+                    f"asking the local vision model to reread a low-confidence crop "
+                    f"({block.confidence:.0%})"
                 )
+                with Heartbeat(
+                    f"[ocr] page {page_art.page_number}: waiting on the local vision model"
+                ):
+                    resp = llm.chat_local(
+                        system_prompt=_OCR_REPAIR_SYSTEM,
+                        user_prompt="Transcribe the exact Hindi/Sanskrit text in this cropped scan.",
+                        stage="ocr_repair",
+                        item_key=block.block_id,
+                        image_path=crop_path,
+                        temperature=0.0,
+                    )
                 candidate = normalize_devanagari(resp.text)
                 if candidate and not looks_garbled_ocr(candidate):
                     repaired_text = candidate
@@ -624,88 +643,161 @@ def run_ocr_stage(ws: BookWorkspace, cfg: H2EConfig, force: bool = False) -> lis
     state.mark_stage_started("ocr", {"primary_engine": cfg.ocr.primary_engine})
     if force:
         state.clear_stage_checkpoints("ocr")
+        state.clear_stage_checkpoints("ocr_layout")
         state.clear_review_flags("ocr")
 
     use_surya = cfg.ocr.primary_engine == "surya" and _surya_available()
     effective_engine = "surya" if use_surya else "tesseract"
 
     try:
-        # Phase 2A: Run OCR/layout FIRST (before touching Ollama!) to keep M1 16 GB RAM clean
-        pending_pages: list[PageArtifact] = []
         results_by_page: dict[int, PageOcrResult] = {}
+        needs_recognition: list[PageArtifact] = []
+        needs_repair: list[PageArtifact] = []
 
         for page_art in manifest.pages:
             item_key = f"page_{page_art.page_number:04d}"
             out_json = ws.ocr_dir / f"{item_key}.json"
-            if not force and state.is_item_completed("ocr", item_key) and out_json.exists():
-                results_by_page[page_art.page_number] = PageOcrResult.model_validate_json(
-                    out_json.read_text(encoding="utf-8")
-                )
+            existing = None if force else _load_saved_page(out_json)
+            if existing is not None and _page_is_final(existing, state, item_key):
+                existing.finalized = True
+                results_by_page[page_art.page_number] = existing
+                if not state.is_item_completed("ocr", item_key):
+                    _checkpoint_ocr_page(state, item_key, existing)
+                continue
+            if existing is not None:
+                results_by_page[page_art.page_number] = existing
+                needs_repair.append(page_art)
+                continue
+            needs_recognition.append(page_art)
+
+        total = len(manifest.pages)
+        log(
+            f"[ocr] resuming local OCR ({effective_engine}): "
+            f"{total - len(needs_recognition) - len(needs_repair)}/{total} pages already final, "
+            f"{len(needs_repair)} need repair only, {len(needs_recognition)} still need recognition"
+        )
+
+        if needs_recognition:
+            if use_surya:
+                batch_size = max(1, cfg.ocr.batch_size)
+                done = 0
+                for start_idx in range(0, len(needs_recognition), batch_size):
+                    batch = needs_recognition[start_idx : start_idx + batch_size]
+                    done += len(batch)
+                    log(
+                        f"[ocr] recognizing pages {batch[0].page_number}-{batch[-1].page_number} "
+                        f"({done}/{len(needs_recognition)} remaining pages in this run)"
+                    )
+                    for page_result in _run_surya_batch(ws, batch, cfg):
+                        _save_unfinalized_page(ws, state, page_result)
+                        results_by_page[page_result.page_number] = page_result
+                        log(
+                            f"[ocr] page {page_result.page_number}/{total} recognized "
+                            f"({len(page_result.blocks)} blocks, confidence {page_result.mean_confidence:.0%}) "
+                            "and saved"
+                        )
             else:
-                pending_pages.append(page_art)
+                for index, page_art in enumerate(needs_recognition, start=1):
+                    log(
+                        f"[ocr] page {page_art.page_number}/{total}: starting recognition "
+                        f"({index}/{len(needs_recognition)} remaining)"
+                    )
+                    page_result = _run_tesseract_page(ws, page_art, cfg)
+                    _save_unfinalized_page(ws, state, page_result)
+                    results_by_page[page_result.page_number] = page_result
+                    log(
+                        f"[ocr] page {page_art.page_number}/{total}: recognition saved "
+                        f"({len(page_result.blocks)} blocks, confidence {page_result.mean_confidence:.0%})"
+                    )
+            needs_repair = needs_recognition + needs_repair
 
-        if pending_pages:
-            with Progress() as progress:
-                task = progress.add_task(
-                    f"Running local OCR ({effective_engine})...", total=len(pending_pages)
-                )
-                if use_surya:
-                    bs = max(1, cfg.ocr.batch_size)
-                    for i in range(0, len(pending_pages), bs):
-                        batch = pending_pages[i : i + bs]
-                        batch_results = _run_surya_batch(ws, batch, cfg)
-                        for p_res in batch_results:
-                            results_by_page[p_res.page_number] = p_res
-                            progress.advance(task)
-                else:
-                    for page_art in pending_pages:
-                        p_res = _run_tesseract_page(ws, page_art, cfg)
-                        results_by_page[p_res.page_number] = p_res
-                        progress.advance(task)
+        release_torch_memory()
 
-            # Release PyTorch/Surya memory BEFORE invoking Ollama VLM for crop repairs
-            release_torch_memory()
-
-            # Phase 2B: Selective crop-only VLM repair on low-confidence blocks
+        if needs_repair:
             llm = HybridLlmClient(cfg.translation, state)
             did_vlm = False
-            for page_art in pending_pages:
-                p_res = results_by_page[page_art.page_number]
-                repaired = _repair_low_confidence_blocks(ws, page_art, p_res, cfg, llm, state)
+            for index, page_art in enumerate(needs_repair, start=1):
+                page_result = results_by_page[page_art.page_number]
+                low_blocks = sum(
+                    1
+                    for block in page_result.blocks
+                    if block.text and block.confidence < cfg.ocr.min_line_confidence
+                )
+                log(
+                    f"[ocr] page {page_art.page_number}/{total}: reviewing low-confidence text "
+                    f"({index}/{len(needs_repair)}, {low_blocks} weak blocks)"
+                )
+                repaired = _repair_low_confidence_blocks(ws, page_art, page_result, cfg, llm, state)
                 if repaired > 0:
                     did_vlm = True
-                item_key = f"page_{page_art.page_number:04d}"
-                out_json = ws.ocr_dir / f"{item_key}.json"
-                out_json.write_text(p_res.model_dump_json(indent=2), encoding="utf-8")
-                state.set_checkpoint(
-                    "ocr",
-                    item_key,
-                    "completed",
-                    {"engine": p_res.engine, "mean_conf": p_res.mean_confidence, "vlm_repairs": repaired},
+                page_result.finalized = True
+                _write_page_json(ws, page_result)
+                _checkpoint_ocr_page(state, f"page_{page_art.page_number:04d}", page_result)
+                log(
+                    f"[ocr] page {page_art.page_number}/{total}: complete "
+                    f"(confidence {page_result.mean_confidence:.0%}, repairs {repaired})"
                 )
-
             if did_vlm and cfg.runtime.unload_ollama_after_stage:
                 llm.unload_local()
 
-        ordered = [results_by_page[p.page_number] for p in manifest.pages]
-        # Write combined OCR index
+        ordered = [results_by_page[page.page_number] for page in manifest.pages]
+        mean_confidence = sum(page.mean_confidence for page in ordered) / max(1, len(ordered))
         (ws.ocr_dir / "index.json").write_text(
             json.dumps(
                 {
                     "engine": effective_engine,
                     "total_pages": len(ordered),
-                    "mean_confidence": round(
-                        sum(r.mean_confidence for r in ordered) / max(1, len(ordered)), 4
-                    ),
+                    "mean_confidence": round(mean_confidence, 4),
                 },
                 indent=2,
             ),
             encoding="utf-8",
         )
-        state.mark_stage_completed(
-            "ocr", {"engine": effective_engine, "pages": len(ordered)}
-        )
+        log(f"[ocr] finished {len(ordered)} pages, mean confidence {mean_confidence:.0%}")
+        state.mark_stage_completed("ocr", {"engine": effective_engine, "pages": len(ordered)})
         return ordered
     except Exception as exc:
         state.mark_stage_failed("ocr", str(exc))
         raise
+
+
+def _load_saved_page(path: Path) -> PageOcrResult | None:
+    if not path.exists() or path.stat().st_size < 10:
+        return None
+    try:
+        return PageOcrResult.model_validate_json(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _page_is_final(page: PageOcrResult, state: ProjectState, item_key: str) -> bool:
+    return page.finalized or state.is_item_completed("ocr", item_key)
+
+
+def _write_page_json(ws: BookWorkspace, page: PageOcrResult) -> None:
+    path = ws.ocr_dir / f"page_{page.page_number:04d}.json"
+    path.write_text(page.model_dump_json(indent=2), encoding="utf-8")
+
+
+def _save_unfinalized_page(ws: BookWorkspace, state: ProjectState, page: PageOcrResult) -> None:
+    page.finalized = False
+    _write_page_json(ws, page)
+    state.set_checkpoint(
+        "ocr_layout",
+        f"page_{page.page_number:04d}",
+        "completed",
+        {"engine": page.engine, "mean_conf": page.mean_confidence},
+    )
+
+
+def _checkpoint_ocr_page(state: ProjectState, item_key: str, page: PageOcrResult) -> None:
+    state.set_checkpoint(
+        "ocr",
+        item_key,
+        "completed",
+        {
+            "engine": page.engine,
+            "mean_conf": page.mean_confidence,
+            "vlm_repairs": page.vlm_repairs,
+        },
+    )

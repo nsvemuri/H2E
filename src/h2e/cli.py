@@ -13,6 +13,9 @@ from rich.table import Table
 
 from h2e.doctor import run_doctor
 from h2e.models import H2EConfig
+from h2e.progress import log
+from h2e.quality import assess_workspace, print_quality
+from h2e.resume import log_resume_plan, stage_outputs_ready
 from h2e.state import ProjectState
 from h2e.workspace import BookWorkspace
 
@@ -233,22 +236,28 @@ def run(
     ws.initialize(source_pdf=pdf_path, config=cfg)
     cfg.save(ws.config_path)
 
-    stages: list[tuple[str, list[str]]] = [
-        ("ingest", ["ingest", str(pdf_path), "--slug", ws.slug] + (["--pages", pages] if pages else [])),
-        ("ocr", ["ocr", str(ws.root)] + (["--engine", engine] if engine else [])),
-        ("glossary", ["glossary", str(ws.root)]),
-        ("images-extract", ["images", str(ws.root)]),
+    stages: list[tuple[str, str, list[str]]] = [
+        ("ingest", "ingest", ["ingest", str(pdf_path), "--slug", ws.slug] + (["--pages", pages] if pages else [])),
+        ("ocr", "ocr", ["ocr", str(ws.root)] + (["--engine", engine] if engine else [])),
+        ("glossary", "glossary", ["glossary", str(ws.root)]),
+        ("images-extract", "images", ["images", str(ws.root)]),
         (
+            "translate",
             "translate",
             ["translate", str(ws.root), "--max-budget-usd", str(max_budget_usd)]
             + (["--cloud"] if cfg.translation.cloud_enabled else []),
         ),
-        ("images-render", ["images", str(ws.root), "--render-only"]),
-        ("build", ["build", str(ws.root)]),
+        ("images-render", "images_render", ["images", str(ws.root), "--render-only"]),
+        ("build", "build", ["build", str(ws.root)]),
     ]
 
-    for stage_name, args in stages:
+    log_resume_plan(ws)
+    for stage_name, stage_key, args in stages:
         console.rule(f"[bold cyan]Stage: {stage_name}[/bold cyan]")
+        if stage_outputs_ready(ws, stage_key):
+            log(f"[resume] {stage_name} already completed cleanly; continuing from the next stage")
+            continue
+        log(f"[resume] running {stage_name} (completed pages and blocks inside it are reused)")
         if cfg.runtime.isolate_ml_stages:
             cmd = [sys.executable, "-m", "h2e.cli", *args]
             proc = subprocess.run(cmd, check=False)
@@ -263,6 +272,7 @@ def run(
                 raise typer.Exit(code=proc.returncode)
 
     console.print(f"\n[bold green]Pipeline finished![/bold green] Final PDF: {ws.output_pdf_path}")
+    print_quality(assess_workspace(ws))
 
 
 @app.command()
@@ -280,7 +290,16 @@ def status(
     table.add_column("Checkpoints")
     table.add_column("Finished At")
 
-    for name in ("ingest", "ocr", "reconstruct", "glossary", "images", "translate", "build"):
+    for name in (
+        "ingest",
+        "ocr",
+        "reconstruct",
+        "glossary",
+        "images",
+        "images_render",
+        "translate",
+        "build",
+    ):
         info = stages.get(name, {})
         counts = state.count_checkpoints(name)
         count_str = ", ".join(f"{k}:{v}" for k, v in counts.items()) or "-"

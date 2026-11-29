@@ -270,6 +270,9 @@ class PageOcrResult(BaseModel):
     mean_confidence: float
     blocks: list[LayoutBlock] = Field(default_factory=list)
     vlm_repairs: int = 0
+    # False while recognition is saved but crop repair has not finished.
+    # A crash can resume from this file instead of re-reading the page.
+    finalized: bool = False
 
 
 # ---------------------------------------------------------------------------

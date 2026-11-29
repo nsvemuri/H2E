@@ -8,6 +8,7 @@ from collections import Counter
 
 from h2e.llm import HybridLlmClient
 from h2e.models import BookDocument, BookGlossary, GlossaryEntry, H2EConfig
+from h2e.progress import Heartbeat, log
 from h2e.state import ProjectState
 from h2e.text_utils import extract_devanagari_words
 from h2e.workspace import BookWorkspace
@@ -388,7 +389,13 @@ def run_glossary_stage(
 ) -> BookGlossary:
     """Extract book-level spiritual glossary and save to editable `glossary.yaml`."""
     if ws.glossary_path.exists() and not force:
-        return BookGlossary.load(ws.glossary_path)
+        glossary = BookGlossary.load(ws.glossary_path)
+        ProjectState(ws.state_db_path).mark_stage_completed(
+            "glossary",
+            {"terms": len(glossary.entries), "resumed": True},
+        )
+        log(f"[glossary] reusing {ws.glossary_path.name} ({len(glossary.entries)} terms)")
+        return glossary
 
     if not ws.reconstructed_book_path.exists():
         raise FileNotFoundError(
@@ -443,17 +450,19 @@ def run_glossary_stage(
         if candidates and llm.is_ollama_available():
             cand_list = ", ".join(f"{w} ({c})" for w, c in candidates)
             try:
-                resp = llm.chat_local(
-                    system_prompt=_GLOSSARY_SYSTEM,
-                    user_prompt=(
-                        f"Book title (Hindi): {doc.metadata.title_hindi}\n"
-                        f"Candidate recurring terms (with counts): {cand_list}\n"
-                        "Return ONLY a JSON array for genuine spiritual/philosophical/proper terms."
-                    ),
-                    stage="glossary",
-                    item_key="term_enrichment",
-                    temperature=0.1,
-                )
+                log(f"[glossary] asking the local model to classify {len(candidates)} recurring terms")
+                with Heartbeat("[glossary] still waiting on the local model"):
+                    resp = llm.chat_local(
+                        system_prompt=_GLOSSARY_SYSTEM,
+                        user_prompt=(
+                            f"Book title (Hindi): {doc.metadata.title_hindi}\n"
+                            f"Candidate recurring terms (with counts): {cand_list}\n"
+                            "Return ONLY a JSON array for genuine spiritual/philosophical/proper terms."
+                        ),
+                        stage="glossary",
+                        item_key="term_enrichment",
+                        temperature=0.1,
+                    )
                 for item in _extract_json_array(resp.text):
                     hi = str(item.get("hindi", "")).strip()
                     eng = str(item.get("english", "")).strip()

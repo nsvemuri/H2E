@@ -7,9 +7,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pymupdf
-from rich.progress import Progress
 
 from h2e.models import H2EConfig, IngestConfig, IngestManifest, PageArtifact
+from h2e.progress import Heartbeat, log
 from h2e.state import ProjectState
 from h2e.workspace import BookWorkspace
 
@@ -249,10 +249,10 @@ def run_ingest(
         selected_pdf_pages = parse_page_spec(page_spec, total_pdf_pages)
         artifacts: list[PageArtifact] = []
         logical_page = 0
+        total_pdf = len(selected_pdf_pages)
 
-        with Progress() as progress:
-            task = progress.add_task("Ingesting PDF pages...", total=len(selected_pdf_pages))
-            for pdf_pno in selected_pdf_pages:
+        for pdf_index, pdf_pno in enumerate(selected_pdf_pages, start=1):
+                log(f"[ingest] PDF page {pdf_pno} ({pdf_index}/{total_pdf})")
                 bgr = _extract_page_bgr(doc, pdf_pno - 1, cfg.ingest)
                 halves = split_spread_if_needed(bgr, cfg.ingest)
 
@@ -261,8 +261,14 @@ def run_ingest(
                     item_key = f"page_{logical_page:04d}"
                     raw_path = ws.raw_pages_dir / f"{item_key}.png"
                     ocr_path = ws.clean_pages_dir / f"{item_key}.png"
+                    files_ready = (
+                        raw_path.exists()
+                        and ocr_path.exists()
+                        and raw_path.stat().st_size > 0
+                        and ocr_path.stat().st_size > 0
+                    )
 
-                    if not force and state.is_item_completed("ingest", item_key) and raw_path.exists() and ocr_path.exists():
+                    if not force and files_ready:
                         existing = cv2.imread(str(raw_path), cv2.IMREAD_COLOR)
                         h, w = existing.shape[:2]
                         artifacts.append(
@@ -277,6 +283,14 @@ def run_ingest(
                                 dpi=cfg.ingest.dpi,
                             )
                         )
+                        if not state.is_item_completed("ingest", item_key):
+                            state.set_checkpoint(
+                                "ingest",
+                                item_key,
+                                "completed",
+                                {"source_pdf_page": pdf_pno, "side": side, "recovered": True},
+                            )
+                        log(f"[ingest] logical page {logical_page}: already on disk, skipping")
                         continue
 
                     processed_bgr = (
@@ -287,10 +301,12 @@ def run_ingest(
 
                     skew = 0.0
                     if cfg.ingest.deskew:
-                        skew = estimate_skew_angle(
-                            cv2.cvtColor(processed_bgr, cv2.COLOR_BGR2GRAY),
-                            max_angle=cfg.ingest.max_skew_angle,
-                        )
+                        log(f"[ingest] logical page {logical_page}: measuring skew and cleaning the scan")
+                        with Heartbeat(f"[ingest] logical page {logical_page} is still being cleaned"):
+                            skew = estimate_skew_angle(
+                                cv2.cvtColor(processed_bgr, cv2.COLOR_BGR2GRAY),
+                                max_angle=cfg.ingest.max_skew_angle,
+                            )
                         if abs(skew) >= 0.25:
                             processed_bgr = rotate_image(processed_bgr, skew)
 
@@ -319,7 +335,7 @@ def run_ingest(
                         "completed",
                         {"source_pdf_page": pdf_pno, "side": side, "skew": skew},
                     )
-                progress.advance(task)
+                    log(f"[ingest] logical page {logical_page}: saved ({w}x{h}, skew {skew:.2f}°)")
 
         doc.close()
         manifest = IngestManifest(
