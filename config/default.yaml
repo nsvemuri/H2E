@@ -60,7 +60,7 @@ translation:
   local_provider: "ollama"
   local_model: "gemma3:12b"
   ollama_base_url: "http://localhost:11434"
-  ollama_timeout_seconds: 180
+  ollama_timeout_seconds: 600
   local_temperature: 0.25
 
   # Selective Cloud Escalation via LiteLLM (provider-agnostic; configure API key via env var)

@@ -79,7 +79,7 @@ class TranslationConfig(BaseModel):
     local_provider: str = "ollama"
     local_model: str = "gemma3:12b"
     ollama_base_url: str = "http://localhost:11434"
-    ollama_timeout_seconds: int = 180
+    ollama_timeout_seconds: int = 600
     local_temperature: float = 0.25
 
     cloud_enabled: bool = False

@@ -80,21 +80,30 @@ class HybridLlmClient:
             encoded = base64.b64encode(image_path.read_bytes()).decode("ascii")
             user_msg["images"] = [encoded]
 
+        options: dict[str, object] = {
+            "temperature": self.cfg.local_temperature if temperature is None else temperature,
+        }
+        # Cap generation so a rambling reply cannot run until the HTTP timeout.
+        # Translation length tracks the source; OCR crops stay short.
+        source_chars = len(user_prompt)
+        options["num_predict"] = min(1536, max(384, source_chars // 2))
         payload = {
             "model": model,
             "stream": False,
-            "options": {
-                "temperature": self.cfg.local_temperature if temperature is None else temperature,
-            },
+            "keep_alive": "30m",
+            "options": options,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 user_msg,
             ],
         }
+        # Older project configs saved a 180s timeout, which gemma3:12b on an M1
+        # exceeds while loading or translating a long passage. Never wait less than 10 minutes.
+        read_timeout = max(float(self.cfg.ollama_timeout_seconds), 600.0)
         resp = httpx.post(
             f"{self.cfg.ollama_base_url.rstrip('/')}/api/chat",
             json=payload,
-            timeout=float(self.cfg.ollama_timeout_seconds),
+            timeout=httpx.Timeout(connect=30.0, read=read_timeout, write=60.0, pool=30.0),
         )
         resp.raise_for_status()
         data = resp.json()

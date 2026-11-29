@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
+
+import httpx
 
 from h2e.llm import HybridLlmClient, LlmResponse
 from h2e.models import (
@@ -145,6 +148,105 @@ def _parse_json_object(raw: str) -> dict[str, str]:
     return {}
 
 
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[।॥.!?])\s+|\n+")
+
+
+def split_translation_chunks(text: str, target_chars: int) -> list[str]:
+    """Split a passage on sentence boundaries so each local call stays small enough to finish."""
+    cleaned = text.strip()
+    target = max(400, target_chars)
+    if len(cleaned) <= target:
+        return [cleaned] if cleaned else []
+
+    sentences = [part.strip() for part in _SENTENCE_SPLIT_RE.split(cleaned) if part.strip()]
+    if len(sentences) <= 1:
+        return _hard_split(cleaned, target)
+
+    chunks: list[str] = []
+    current = ""
+    for sentence in sentences:
+        if len(sentence) > target:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.extend(_hard_split(sentence, target))
+            continue
+        candidate = f"{current} {sentence}".strip() if current else sentence
+        if len(candidate) <= target:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+            current = sentence
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _hard_split(text: str, target_chars: int) -> list[str]:
+    return [
+        piece.strip()
+        for piece in (text[index : index + target_chars] for index in range(0, len(text), target_chars))
+        if piece.strip()
+    ]
+
+
+def _local_translate_source(
+    llm: HybridLlmClient,
+    *,
+    system_prompt: str,
+    build_user_prompt: Callable[[str], str],
+    source: str,
+    stage: str,
+    item_key: str,
+    temperature: float | None = None,
+) -> LlmResponse:
+    """Call the local model, and split the source if that call times out."""
+    try:
+        return llm.chat_local(
+            system_prompt=system_prompt,
+            user_prompt=build_user_prompt(source),
+            stage=stage,
+            item_key=item_key,
+            temperature=temperature,
+        )
+    except httpx.TimeoutException:
+        parts = split_translation_chunks(source, max(400, len(source) // 2))
+        if len(parts) < 2:
+            log(f"[translate] {item_key} timed out; retrying the same passage once")
+            return llm.chat_local(
+                system_prompt=system_prompt,
+                user_prompt=build_user_prompt(source),
+                stage=stage,
+                item_key=f"{item_key}_retry",
+                temperature=temperature,
+            )
+        log(
+            f"[translate] {item_key} timed out after the local model wait; "
+            f"continuing in {len(parts)} smaller parts"
+        )
+        translated = [
+            _local_translate_source(
+                llm,
+                system_prompt=system_prompt,
+                build_user_prompt=build_user_prompt,
+                source=part,
+                stage=stage,
+                item_key=f"{item_key}_p{index}",
+                temperature=temperature,
+            )
+            for index, part in enumerate(parts, start=1)
+        ]
+        return LlmResponse(
+            text="\n\n".join(part.text.strip() for part in translated if part.text.strip()),
+            tier="local",
+            provider="ollama",
+            model=translated[-1].model,
+            prompt_tokens=sum(part.prompt_tokens for part in translated),
+            completion_tokens=sum(part.completion_tokens for part in translated),
+        )
+
+
 def _translate_verse_block(
     blk: BookBlock,
     glossary: BookGlossary,
@@ -155,19 +257,25 @@ def _translate_verse_block(
 ) -> None:
     relevant = select_relevant_glossary(blk.hindi_text, glossary)
     gloss_str = format_glossary_prompt(relevant, glossary.style_notes)
-    user_prompt = (
-        f"{gloss_str}\n\n"
-        + (f"Preceding context: {rolling_context}\n\n" if rolling_context else "")
-        + f"Original Devanagari verse:\n{blk.hindi_text}"
-    )
+    chunks = split_translation_chunks(blk.hindi_text, cfg.translation.chunk_target_chars) or [blk.hindi_text]
+    if len(chunks) > 1:
+        log(f"[translate] {blk.block_id}: splitting verse into {len(chunks)} parts")
+
+    def _verse_prompt(source: str) -> str:
+        return (
+            f"{gloss_str}\n\n"
+            + (f"Preceding context: {rolling_context}\n\n" if rolling_context else "")
+            + f"Original Devanagari verse:\n{source}"
+        )
 
     resp: LlmResponse | None = None
-    # Tier 2 direct escalation for poetic/Sanskrit verses when cloud is enabled
-    if cfg.translation.cloud_enabled and cfg.translation.escalate_verses:
+    # Tier 2 direct escalation for poetic/Sanskrit verses when cloud is enabled.
+    # Long verses stay local and chunked; one cloud call would be the expensive path.
+    if cfg.translation.cloud_enabled and cfg.translation.escalate_verses and len(chunks) == 1:
         try:
             resp = llm.chat_cloud(
                 system_prompt=_VERSE_SYSTEM_PROMPT,
-                user_prompt=user_prompt,
+                user_prompt=_verse_prompt(chunks[0]),
                 stage="translate_verse",
                 item_key=blk.block_id,
                 model_override=cfg.translation.cloud_verse_model,
@@ -181,11 +289,24 @@ def _translate_verse_block(
             blk.review_reasons.append(f"Cloud verse call failed, used local ({exc})")
 
     if resp is None:
-        resp = llm.chat_local(
-            system_prompt=_VERSE_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            stage="translate_verse",
-            item_key=blk.block_id,
+        parts = [
+            _local_translate_source(
+                llm,
+                system_prompt=_VERSE_SYSTEM_PROMPT,
+                build_user_prompt=_verse_prompt,
+                source=chunk,
+                stage="translate_verse",
+                item_key=blk.block_id if len(chunks) == 1 else f"{blk.block_id}_v{index}",
+            )
+            for index, chunk in enumerate(chunks, start=1)
+        ]
+        resp = LlmResponse(
+            text="\n\n".join(part.text.strip() for part in parts if part.text.strip()),
+            tier="local",
+            provider="ollama",
+            model=parts[-1].model,
+            prompt_tokens=sum(part.prompt_tokens for part in parts),
+            completion_tokens=sum(part.completion_tokens for part in parts),
         )
 
     parsed = _parse_json_object(resp.text)
@@ -227,33 +348,57 @@ def _translate_prose_block(
         LayoutLabel.QUOTE: "This is a quoted spiritual saying or epigraph.",
     }.get(blk.kind, "Translate this spiritual book passage faithfully into graceful English.")
 
-    user_prompt = (
-        f"{gloss_str}\n\n"
-        + (f"Preceding context: {rolling_context}\n\n" if rolling_context else "")
-        + f"{kind_hint}\n\nOriginal Hindi text:\n{blk.hindi_text}"
-    )
+    chunks = split_translation_chunks(blk.hindi_text, cfg.translation.chunk_target_chars) or [blk.hindi_text]
+    if len(chunks) > 1:
+        log(
+            f"[translate] {blk.block_id}: splitting {len(blk.hindi_text)} characters "
+            f"into {len(chunks)} parts"
+        )
 
-    # Tier 0: Local Ollama gemma3:12b ($0)
-    resp = llm.chat_local(
-        system_prompt=_PROSE_SYSTEM_PROMPT,
-        user_prompt=user_prompt,
-        stage="translate_prose",
-        item_key=blk.block_id,
+    def _prose_prompt(source: str) -> str:
+        return (
+            f"{gloss_str}\n\n"
+            + (f"Preceding context: {rolling_context}\n\n" if rolling_context else "")
+            + f"{kind_hint}\n\nOriginal Hindi text:\n{source}"
+        )
+
+    # Tier 0: Local Ollama gemma3:12b ($0), one short call per chunk.
+    parts = [
+        _local_translate_source(
+            llm,
+            system_prompt=_PROSE_SYSTEM_PROMPT,
+            build_user_prompt=_prose_prompt,
+            source=chunk,
+            stage="translate_prose",
+            item_key=blk.block_id if len(chunks) == 1 else f"{blk.block_id}_c{index}",
+        )
+        for index, chunk in enumerate(chunks, start=1)
+    ]
+    resp = LlmResponse(
+        text="\n\n".join(part.text.strip() for part in parts if part.text.strip()),
+        tier="local",
+        provider="ollama",
+        model=parts[-1].model,
+        prompt_tokens=sum(part.prompt_tokens for part in parts),
+        completion_tokens=sum(part.completion_tokens for part in parts),
     )
     qe = evaluate_translation_quality(blk.hindi_text, resp.text, relevant, cfg.translation)
 
-    # Tier 1: Local corrective retry ($0) if quality gate failed
+    # Tier 1: Local corrective retry ($0) if quality gate failed.
+    # Skip this for an already-chunked passage; resending the whole block is what timed out.
     retries = 0
-    while not qe.passed and retries < cfg.translation.max_local_retries:
+    while not qe.passed and retries < cfg.translation.max_local_retries and len(chunks) == 1:
         retries += 1
-        fix_prompt = (
-            f"{user_prompt}\n\n"
-            f"Previous draft had issues: {'; '.join(qe.issues)}.\n"
-            "Fix every issue completely. Ensure ZERO Devanagari remains and honor all glossary terms."
-        )
-        retry_resp = llm.chat_local(
+        issues = "; ".join(qe.issues)
+        retry_resp = _local_translate_source(
+            llm,
             system_prompt=_PROSE_SYSTEM_PROMPT,
-            user_prompt=fix_prompt,
+            build_user_prompt=lambda source, issues=issues: (
+                f"{_prose_prompt(source)}\n\n"
+                f"Previous draft had issues: {issues}.\n"
+                "Fix every issue completely. Ensure ZERO Devanagari remains and honor all glossary terms."
+            ),
+            source=chunks[0],
             stage="translate_retry",
             item_key=blk.block_id,
             temperature=0.15,
@@ -269,12 +414,13 @@ def _translate_prose_block(
     if (
         not qe.passed
         and cfg.translation.cloud_enabled
+        and len(chunks) == 1
         and cfg.translation.escalate_on_quality_fail
     ):
         try:
             cloud_resp = llm.chat_cloud(
                 system_prompt=_PROSE_SYSTEM_PROMPT,
-                user_prompt=user_prompt,
+                user_prompt=_prose_prompt(chunks[0]),
                 stage="translate_escalate",
                 item_key=blk.block_id,
                 notes="Quality gate escalation: " + "; ".join(qe.issues),

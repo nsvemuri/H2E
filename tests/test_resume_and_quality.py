@@ -6,11 +6,21 @@ from pathlib import Path
 
 from h2e.models import H2EConfig, IngestManifest, PageArtifact, PageOcrResult
 from h2e.pipeline.ocr import run_ocr_stage
+from h2e.pipeline.translate import split_translation_chunks
 from h2e.progress import Heartbeat
 from h2e.quality import assess_workspace, combine_quality, quality_band
 from h2e.resume import resume_summary, stage_outputs_ready
 from h2e.state import ProjectState
 from h2e.workspace import BookWorkspace
+
+
+def test_long_passages_are_split_before_the_local_model() -> None:
+    assert split_translation_chunks("आत्मा अमर है।", 1800) == ["आत्मा अमर है।"]
+    long_passage = " ".join(["यह एक पूरा वाक्य है।" for _ in range(80)])
+    parts = split_translation_chunks(long_passage, 400)
+    assert len(parts) > 1
+    assert all(len(part) <= 400 for part in parts)
+    assert "".join(parts).replace(" ", "") == long_passage.replace(" ", "")
 
 
 def test_quality_band_and_blend() -> None:
